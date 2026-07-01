@@ -1,0 +1,1684 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Stepper.h>
+
+// ==================== PIN MAX6675 ====================
+const int thermoSO  = 27;
+const int thermoCS  = 25;
+const int thermoSCK = 26;
+
+// ==================== PIN LCD I2C ====================
+const int lcdSDA = 21;
+const int lcdSCL = 22;
+
+// ==================== PIN PASSIVE BUZZER ====================
+const int buzzerPin = 4;
+
+// ==================== PIN ULN2003 + 28BYJ-48 ====================
+const int motorIn1 = 18;
+const int motorIn2 = 19;
+const int motorIn3 = 23;
+const int motorIn4 = 5;
+
+const int stepsPerRevolution = 2048;
+Stepper stepperMotor(stepsPerRevolution, motorIn1, motorIn3, motorIn2, motorIn4);
+
+// ==================== LCD ====================
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ==================== WEB SERVER LOCAL HP ====================
+WebServer server(80);
+WebSocketsServer webSocket(81);
+
+// Mode lokal untuk sidang
+const char* apSSID = "SmartFryer-ESP32";
+const char* apPASS = "12345678";
+IPAddress apLocalIP(192, 168, 4, 1);
+IPAddress apGateway(192, 168, 4, 1);
+IPAddress apSubnet(255, 255, 255, 0);
+
+// Mode online backend opsional
+const char* wifiSSID = "itel RS4";
+const char* wifiPASS = "";
+
+String backendBaseUrl = "http://192.168.4.2:8000/api";
+String deviceCode = "FRYER-001";
+String apiToken = "";
+
+// Endpoint backend
+String endpointPresetActive = "/fryer/presets/active";
+String endpointLog = "/fryer/logs";
+String endpointMonitoringHeartbeat = "/fryer/monitoring/heartbeat";
+String endpointCommandPending = "/fryer/commands/pending";
+String endpointCommandAckBase = "/fryer/commands";
+
+// ==================== DEFAULT SETTING ====================
+float suhuMin = 160.0;
+float suhuMax = 180.0;
+float suhuBahaya = 200.0;
+int durasiGoreng = 300;
+
+// ==================== PRESET ====================
+int activePresetId = 0;
+String activePresetName = "Default";
+bool presetOnlineLoaded = false;
+
+// ==================== MOTOR ====================
+int motorStepOpen  = 512;
+int motorStepClose = 0;
+int motorSpeedRPM  = 10;
+int motorStepLow   = 256;
+int motorStepMedium = 512;
+int motorStepHigh  = 768;
+int motorCurrentStep = 0;
+bool motorStartupToHigh = true;
+
+// ==================== STATUS ====================
+float suhuC = -999.0;
+
+String statusSistem = "INIT";
+String statusSensor = "BELUM DIBACA";
+String statusMotor  = "OFF";
+String statusBuzzer = "OFF";
+String statusOnline = "OFFLINE";
+
+bool prosesAktif = false;
+bool prosesSelesai = false;
+bool sensorError = false;
+bool menungguKonfirmasi = false;
+bool finishResultPendingUpload = false;
+bool systemInitialized = false;
+bool webSocketStarted = false;
+
+String finishStandbyMode = "OFF";
+String currentState = "IDLE";
+String heaterStatus = "OFF";
+int motorCurrentDegree = 0;
+float targetTemp = 170.0;
+
+unsigned long waktuMulaiProses = 0;
+unsigned long sisaWaktu = 0;
+
+unsigned long lastReadMillis = 0;
+unsigned long lastLCDMillis  = 0;
+unsigned long lastSerialMillis = 0;
+unsigned long lastHeartbeatMillis = 0;
+unsigned long lastSendLogMillis = 0;
+unsigned long lastCommandPollMillis = 0;
+unsigned long lastFinishUploadRetryMillis = 0;
+unsigned long initializeStartedMillis = 0;
+unsigned long lastWsBroadcastMillis = 0;
+
+const unsigned long intervalRead = 1000;
+const unsigned long intervalLCD  = 1000;
+const unsigned long intervalSerial = 1000;
+const unsigned long intervalMonitoringHeartbeat = 5000;
+const unsigned long intervalSendLog = 30000;
+const unsigned long intervalCommandPoll = 2000;
+const unsigned long intervalFinishUploadRetry = 3000;
+const unsigned long intervalInitializing = 750;
+const unsigned long intervalWsBroadcast = 1000;
+const uint16_t httpTimeoutMs = 800;
+
+bool buzzerContinuousMode = false;
+bool buzzerPatternActive = false;
+bool buzzerOutputActive = false;
+int buzzerPatternRemainingToggles = 0;
+unsigned long buzzerPatternIntervalMs = 0;
+unsigned long lastBuzzerToggleMillis = 0;
+
+void startFryingProcess();
+void stopFryingProcess();
+bool confirmFinishProcess();
+bool initializeSystem();
+bool enterStandbyMode();
+bool isBackendNetworkAvailable();
+void sendMonitoringHeartbeat();
+void sendLogToBackend();
+String buildMonitoringPayloadJson();
+bool postJsonToBackend(String endpoint, String json, String requestLabel);
+void getActivePresetFromBackend();
+float computeTargetTemperature();
+int degreeToStep(int degree);
+int stepToNearestDegree(int stepValue);
+void moveMotorToDegree(int degree);
+String getMotorLabelFromDegree(int degree);
+void setWorkflowState(String nextState, String displayStatus);
+void updateHeaterStatusFromState();
+void applyAdaptiveThermalControl();
+int getAdaptiveMotorDegree();
+void handleWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
+void broadcastMonitoringSnapshot();
+void sendMonitoringSnapshotToClient(uint8_t num);
+
+// =======================================================
+// HELPER PARSE JSON SEDERHANA
+// =======================================================
+String getJsonString(String json, String key, String defaultValue) {
+  String searchKey = "\"" + key + "\"";
+  int keyIndex = json.indexOf(searchKey);
+  if (keyIndex < 0) return defaultValue;
+
+  int colonIndex = json.indexOf(":", keyIndex);
+  if (colonIndex < 0) return defaultValue;
+
+  int firstQuote = json.indexOf("\"", colonIndex + 1);
+  if (firstQuote < 0) return defaultValue;
+
+  int secondQuote = json.indexOf("\"", firstQuote + 1);
+  if (secondQuote < 0) return defaultValue;
+
+  return json.substring(firstQuote + 1, secondQuote);
+}
+
+float getJsonFloat(String json, String key, float defaultValue) {
+  String searchKey = "\"" + key + "\"";
+  int keyIndex = json.indexOf(searchKey);
+  if (keyIndex < 0) return defaultValue;
+
+  int colonIndex = json.indexOf(":", keyIndex);
+  if (colonIndex < 0) return defaultValue;
+
+  int endIndex = json.indexOf(",", colonIndex + 1);
+  if (endIndex < 0) endIndex = json.indexOf("}", colonIndex + 1);
+  if (endIndex < 0) return defaultValue;
+
+  String value = json.substring(colonIndex + 1, endIndex);
+  value.trim();
+
+  if (value == "null" || value.length() == 0) return defaultValue;
+  return value.toFloat();
+}
+
+int getJsonInt(String json, String key, int defaultValue) {
+  return (int)getJsonFloat(json, key, defaultValue);
+}
+
+String sanitizeJsonValue(String value) {
+  value.replace("\\", "/");
+  value.replace("\"", "'");
+  value.replace("\n", " ");
+  value.replace("\r", " ");
+  return value;
+}
+
+// =======================================================
+// MAX6675
+// =======================================================
+uint16_t readMAX6675Raw() {
+  uint16_t value = 0;
+
+  digitalWrite(thermoCS, LOW);
+  delayMicroseconds(10);
+
+  for (int i = 15; i >= 0; i--) {
+    digitalWrite(thermoSCK, LOW);
+    delayMicroseconds(10);
+
+    if (digitalRead(thermoSO)) {
+      value |= (1 << i);
+    }
+
+    digitalWrite(thermoSCK, HIGH);
+    delayMicroseconds(10);
+  }
+
+  digitalWrite(thermoCS, HIGH);
+  return value;
+}
+
+float readTemperatureC() {
+  uint16_t raw = readMAX6675Raw();
+
+  if (raw & 0x4) {
+    sensorError = true;
+    statusSensor = "ERROR / OPEN";
+    return -999.0;
+  }
+
+  raw >>= 3;
+
+  sensorError = false;
+  statusSensor = "NORMAL";
+
+  return raw * 0.25;
+}
+
+// =======================================================
+// PASSIVE BUZZER
+// =======================================================
+void applyBuzzerOutput(bool isActive) {
+  if (isActive) {
+    tone(buzzerPin, 3000);
+    statusBuzzer = "ON";
+  } else {
+    noTone(buzzerPin);
+    statusBuzzer = "OFF";
+  }
+
+  buzzerOutputActive = isActive;
+}
+
+void buzzerOn() {
+  buzzerContinuousMode = true;
+  buzzerPatternActive = false;
+  buzzerPatternRemainingToggles = 0;
+  applyBuzzerOutput(true);
+}
+
+void buzzerOff() {
+  buzzerContinuousMode = false;
+  buzzerPatternActive = false;
+  buzzerPatternRemainingToggles = 0;
+  applyBuzzerOutput(false);
+}
+
+void startBuzzerPattern(int jumlah, int durasiMs) {
+  if (jumlah <= 0 || durasiMs <= 0) {
+    buzzerOff();
+    return;
+  }
+
+  buzzerContinuousMode = false;
+  buzzerPatternActive = true;
+  buzzerPatternIntervalMs = durasiMs;
+  buzzerPatternRemainingToggles = (jumlah * 2) - 1;
+  lastBuzzerToggleMillis = millis();
+  applyBuzzerOutput(true);
+}
+
+void beep(int jumlah, int durasiMs) {
+  startBuzzerPattern(jumlah, durasiMs);
+}
+
+void updateBuzzer() {
+  if (!buzzerPatternActive) {
+    if (buzzerContinuousMode && !buzzerOutputActive) {
+      applyBuzzerOutput(true);
+    }
+    return;
+  }
+
+  if (millis() - lastBuzzerToggleMillis < buzzerPatternIntervalMs) {
+    return;
+  }
+
+  lastBuzzerToggleMillis = millis();
+  applyBuzzerOutput(!buzzerOutputActive);
+  buzzerPatternRemainingToggles--;
+
+  if (buzzerPatternRemainingToggles <= 0 && !buzzerOutputActive) {
+    buzzerPatternActive = false;
+  }
+}
+
+// =======================================================
+// MOTOR ULN2003
+// =======================================================
+void motorSetup() {
+  stepperMotor.setSpeed(motorSpeedRPM);
+}
+
+void motorStopCoil() {
+  digitalWrite(motorIn1, LOW);
+  digitalWrite(motorIn2, LOW);
+  digitalWrite(motorIn3, LOW);
+  digitalWrite(motorIn4, LOW);
+}
+
+bool isValidMotorPosition(String position) {
+  return position == "OFF" || position == "LOW" || position == "MEDIUM" || position == "HIGH";
+}
+
+bool isValidStandbyMode(String mode) {
+  mode.toUpperCase();
+  return mode == "OFF" || mode == "LOW";
+}
+
+float computeTargetTemperature() {
+  return (suhuMin + suhuMax) / 2.0;
+}
+
+int degreeToStep(int degree) {
+  if (degree <= 0) return motorStepClose;
+  if (degree <= 45) return motorStepLow;
+  if (degree <= 90) return motorStepMedium;
+  return motorStepHigh;
+}
+
+String getMotorLabelFromDegree(int degree) {
+  if (degree <= 0) return "OFF";
+  if (degree <= 45) return "LOW";
+  if (degree <= 90) return "MEDIUM";
+  return "HIGH";
+}
+
+int stepToNearestDegree(int stepValue) {
+  int candidates[4] = {0, 45, 90, 135};
+  int bestDegree = 0;
+  long bestDistance = 2147483647;
+
+  for (int i = 0; i < 4; i++) {
+    int degree = candidates[i];
+    long distance = abs(degreeToStep(degree) - stepValue);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestDegree = degree;
+    }
+  }
+
+  return bestDegree;
+}
+
+int getMotorTargetStep(String position) {
+  if (position == "OFF") return motorStepClose;
+  if (position == "LOW") return motorStepLow;
+  if (position == "MEDIUM") return motorStepMedium;
+  if (position == "HIGH") return motorStepHigh;
+  return motorStepClose;
+}
+
+void moveMotorToStep(int targetStep, String targetLabel) {
+  int stepDelta = targetStep - motorCurrentStep;
+
+  if (stepDelta != 0) {
+    stepperMotor.step(stepDelta);
+    motorCurrentStep = targetStep;
+  }
+
+  statusMotor = targetLabel;
+  motorCurrentDegree = stepToNearestDegree(targetStep);
+  motorStopCoil();
+}
+
+void moveMotorToDegree(int degree) {
+  int normalizedDegree = 0;
+
+  if (degree <= 0) normalizedDegree = 0;
+  else if (degree <= 45) normalizedDegree = 45;
+  else if (degree <= 90) normalizedDegree = 90;
+  else normalizedDegree = 135;
+
+  moveMotorToStep(degreeToStep(normalizedDegree), getMotorLabelFromDegree(normalizedDegree));
+}
+
+void moveMotorToPosition(String targetPosition) {
+  targetPosition.toUpperCase();
+
+  if (!isValidMotorPosition(targetPosition)) {
+    return;
+  }
+
+  moveMotorToStep(getMotorTargetStep(targetPosition), targetPosition);
+}
+
+void applyStartupMotorPosition() {
+  if (!motorStartupToHigh) {
+    return;
+  }
+
+  moveMotorToDegree(135);
+  Serial.println("Motor startup diarahkan ke posisi HIGH sesuai preset.");
+}
+
+void motorOpenAction() {
+  moveMotorToDegree(135);
+}
+
+void motorCloseAction() {
+  moveMotorToDegree(0);
+}
+
+void applyFinishStandbyPosition() {
+  if (finishStandbyMode == "LOW") {
+    moveMotorToPosition("LOW");
+    return;
+  }
+
+  motorCloseAction();
+}
+
+bool setFinishStandbyModeValue(String mode) {
+  mode.toUpperCase();
+
+  if (!isValidStandbyMode(mode)) {
+    return false;
+  }
+
+  finishStandbyMode = mode;
+
+  if (prosesSelesai && !menungguKonfirmasi && !prosesAktif) {
+    applyFinishStandbyPosition();
+  }
+
+  return true;
+}
+
+void updateHeaterStatusFromState() {
+  if (currentState == "INITIALIZING" || currentState == "PREHEATING" || currentState == "COOKING") {
+    heaterStatus = "ON";
+    return;
+  }
+
+  if (currentState == "READY" || currentState == "WAITING_CONFIRMATION" || currentState == "FINISHED" || currentState == "STANDBY") {
+    heaterStatus = "HOLD";
+    return;
+  }
+
+  heaterStatus = "OFF";
+}
+
+void setWorkflowState(String nextState, String displayStatus) {
+  bool changed = currentState != nextState || statusSistem != displayStatus;
+  currentState = nextState;
+  statusSistem = displayStatus;
+  updateHeaterStatusFromState();
+
+  if (changed) {
+    Serial.print("[STATE] ");
+    Serial.print(currentState);
+    Serial.print(" | ");
+    Serial.println(statusSistem);
+
+    if (webSocketStarted) {
+      broadcastMonitoringSnapshot();
+    }
+  }
+}
+
+bool canUseManualOverride() {
+  return currentState == "IDLE" || currentState == "STANDBY" || currentState == "ERROR";
+}
+
+int getAdaptiveMotorDegree() {
+  targetTemp = computeTargetTemperature();
+
+  if (suhuC < targetTemp - 15.0) {
+    return 135;
+  }
+
+  if (suhuC < targetTemp - 5.0) {
+    return 90;
+  }
+
+  return 45;
+}
+
+void applyAdaptiveThermalControl() {
+  if (!systemInitialized) {
+    return;
+  }
+
+  if (sensorError || suhuC == -999.0) {
+    return;
+  }
+
+  if (!(currentState == "PREHEATING" || currentState == "READY" || currentState == "COOKING")) {
+    return;
+  }
+
+  int targetDegree = getAdaptiveMotorDegree();
+
+  if (suhuC > suhuMax && suhuC < suhuBahaya) {
+    targetDegree = 45;
+  }
+
+  if (motorCurrentDegree != targetDegree) {
+    moveMotorToDegree(targetDegree);
+  }
+}
+
+// =======================================================
+// WIFI ONLINE + BACKEND
+// =======================================================
+void connectInternetWiFi() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(apLocalIP, apGateway, apSubnet);
+
+  bool apStarted = WiFi.softAP(apSSID, apPASS);
+
+  if (apStarted) {
+    statusOnline = "AP LOCAL";
+    Serial.println("WiFi AP lokal aktif. HP dan laptop hubungkan ke SmartFryer-ESP32.");
+  } else {
+    statusOnline = "AP ERROR";
+    Serial.println("WiFi AP lokal gagal aktif.");
+  }
+
+  Serial.print("Dashboard lokal HP: http://");
+  Serial.println(WiFi.softAPIP());
+  Serial.print("WebSocket app: ws://");
+  Serial.print(WiFi.softAPIP());
+  Serial.println(":81");
+  Serial.print("Backend laptop AP: ");
+  Serial.println(backendBaseUrl);
+}
+
+bool isBackendNetworkAvailable() {
+  return WiFi.status() == WL_CONNECTED || WiFi.softAPgetStationNum() > 0;
+}
+
+void applyDefaultPreset() {
+  activePresetId = 0;
+  activePresetName = "Default";
+  suhuMin = 160.0;
+  suhuMax = 180.0;
+  suhuBahaya = 200.0;
+  durasiGoreng = 300;
+  motorStepOpen = 768;
+  motorStepClose = 0;
+  motorStepLow = 256;
+  motorStepMedium = 512;
+  motorStepHigh = 768;
+  targetTemp = computeTargetTemperature();
+  if (!systemInitialized) {
+    motorCurrentStep = motorStepClose;
+    motorCurrentDegree = 0;
+    statusMotor = "OFF";
+  }
+  presetOnlineLoaded = false;
+}
+
+void getActivePresetFromBackend() {
+  if (!isBackendNetworkAvailable()) {
+    applyDefaultPreset();
+    Serial.println("Preset online gagal: WiFi offline. Pakai default.");
+    return;
+  }
+
+  HTTPClient http;
+  String url = backendBaseUrl + endpointPresetActive + "?device_code=" + deviceCode;
+
+  http.setTimeout(httpTimeoutMs);
+  http.begin(url);
+  http.addHeader("Accept", "application/json");
+
+  if (apiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + apiToken);
+  }
+
+  int httpCode = http.GET();
+  String payload = http.getString();
+
+  Serial.print("GET preset HTTP Code: ");
+  Serial.println(httpCode);
+  Serial.println(payload);
+
+  if (httpCode == 200 && payload.length() > 5) {
+    activePresetId = getJsonInt(payload, "id", 0);
+    activePresetName = getJsonString(payload, "preset_name", "Default");
+
+    suhuMin = getJsonFloat(payload, "min_temp", 160.0);
+    suhuMax = getJsonFloat(payload, "max_temp", 180.0);
+    suhuBahaya = getJsonFloat(payload, "danger_temp", 200.0);
+    durasiGoreng = getJsonInt(payload, "duration_seconds", 300);
+
+    motorStepOpen = getJsonInt(payload, "motor_open_step", 768);
+    motorStepClose = getJsonInt(payload, "motor_close_step", 0);
+
+    int backendHighStep = getJsonInt(payload, "motor_high_step", 0);
+    if (backendHighStep <= 0) {
+      backendHighStep = max(motorStepOpen, motorStepClose);
+    }
+    if (backendHighStep <= 0) {
+      backendHighStep = 768;
+    }
+
+    motorStepHigh = backendHighStep;
+    motorStepMedium = getJsonInt(payload, "motor_medium_step", max(1, motorStepHigh / 2));
+    motorStepLow = getJsonInt(payload, "motor_low_step", max(1, motorStepHigh / 4));
+
+    if (statusMotor == "OFF") {
+      motorCurrentStep = motorStepClose;
+    }
+
+    if (activePresetId <= 0 || suhuMin >= suhuMax || durasiGoreng <= 0) {
+      applyDefaultPreset();
+      Serial.println("Preset tidak valid. Pakai default.");
+    } else {
+      presetOnlineLoaded = true;
+      targetTemp = computeTargetTemperature();
+      Serial.println("Preset aktif berhasil dipakai.");
+    }
+  } else {
+    applyDefaultPreset();
+    Serial.println("Preset online tidak ditemukan. Pakai default.");
+  }
+
+  targetTemp = computeTargetTemperature();
+
+  http.end();
+}
+
+void ackCommandToBackend(int commandId, String commandStatus, String resultMessage) {
+  if (!isBackendNetworkAvailable() || commandId <= 0) {
+    return;
+  }
+
+  HTTPClient http;
+  String url = backendBaseUrl + endpointCommandAckBase + "/" + String(commandId) + "/ack";
+
+  http.setTimeout(httpTimeoutMs);
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+
+  if (apiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + apiToken);
+  }
+
+  String safeMessage = sanitizeJsonValue(resultMessage);
+
+  String json = "{";
+  json += "\"device_code\":\"" + deviceCode + "\",";
+  json += "\"status\":\"" + commandStatus + "\",";
+  json += "\"result_message\":\"" + safeMessage + "\"";
+  json += "}";
+
+  int httpCode = http.POST(json);
+  String response = http.getString();
+
+  Serial.print("ACK command HTTP Code: ");
+  Serial.println(httpCode);
+  Serial.println(response);
+
+  http.end();
+}
+
+bool executeBackendCommand(String commandType, String motorPosition, String standbyMode, String &resultMessage) {
+  commandType.toUpperCase();
+  motorPosition.toUpperCase();
+  standbyMode.toUpperCase();
+
+  if (commandType == "INITIALIZE") {
+    bool success = initializeSystem();
+    resultMessage = "State: " + currentState + " | Status: " + statusSistem;
+    return success;
+  }
+
+  if (commandType == "START") {
+    startFryingProcess();
+    resultMessage = "State: " + currentState + " | Status: " + statusSistem;
+    return prosesAktif;
+  }
+
+  if (commandType == "STOP" || commandType == "EMERGENCY_STOP") {
+    stopFryingProcess();
+    resultMessage = "State: " + currentState + " | Status: " + statusSistem;
+    return currentState == "ERROR";
+  }
+
+  if (commandType == "FINISH") {
+    bool success = confirmFinishProcess();
+    resultMessage = "State: " + currentState + " | Status: " + statusSistem;
+    return success;
+  }
+
+  if (commandType == "ENTER_STANDBY") {
+    bool success = enterStandbyMode();
+    resultMessage = "State: " + currentState + " | Status: " + statusSistem;
+    return success;
+  }
+
+  if (commandType == "SYNC_PRESET") {
+    getActivePresetFromBackend();
+    sendLogToBackend();
+    resultMessage = "Preset aktif: " + activePresetName;
+    return presetOnlineLoaded || activePresetId == 0;
+  }
+
+  if (commandType == "SEND_LOG") {
+    sendLogToBackend();
+    resultMessage = "Online status: " + statusOnline;
+    return statusOnline == "ONLINE";
+  }
+
+  if (commandType == "TEST_BUZZER") {
+    if (!canUseManualOverride()) {
+      resultMessage = "Manual override terkunci pada state " + currentState;
+      return false;
+    }
+
+    beep(2, 200);
+    sendLogToBackend();
+    resultMessage = "Buzzer selesai dites.";
+    return true;
+  }
+
+  if (commandType == "SET_MOTOR") {
+    if (!canUseManualOverride()) {
+      resultMessage = "Manual override terkunci pada state " + currentState;
+      return false;
+    }
+
+    if (!isValidMotorPosition(motorPosition)) {
+      resultMessage = "Posisi motor tidak valid.";
+      return false;
+    }
+
+    moveMotorToPosition(motorPosition);
+    sendLogToBackend();
+    resultMessage = "Motor di posisi " + statusMotor;
+    return statusMotor == motorPosition;
+  }
+
+  if (commandType == "SET_STANDBY_MODE") {
+    if (!setFinishStandbyModeValue(standbyMode)) {
+      resultMessage = "Mode standby tidak valid.";
+      return false;
+    }
+
+    sendLogToBackend();
+    resultMessage = "Standby mode: " + finishStandbyMode;
+    return true;
+  }
+
+  resultMessage = "Command tidak dikenal.";
+  return false;
+}
+
+void pollCommandFromBackend() {
+  if (!isBackendNetworkAvailable()) {
+    return;
+  }
+
+  HTTPClient http;
+  String url = backendBaseUrl + endpointCommandPending + "?device_code=" + deviceCode;
+
+  http.setTimeout(httpTimeoutMs);
+  http.begin(url);
+  http.addHeader("Accept", "application/json");
+
+  if (apiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + apiToken);
+  }
+
+  int httpCode = http.GET();
+  String payload = http.getString();
+
+  Serial.print("GET command HTTP Code: ");
+  Serial.println(httpCode);
+
+  if (httpCode != 200 || payload.length() < 2) {
+    http.end();
+    return;
+  }
+
+  int hasCommand = getJsonInt(payload, "has_command", 0);
+  if (hasCommand != 1) {
+    http.end();
+    return;
+  }
+
+  int commandId = getJsonInt(payload, "command_id", 0);
+  String commandType = getJsonString(payload, "command_type", "");
+  String motorPosition = getJsonString(payload, "motor_position", "");
+  String standbyMode = getJsonString(payload, "mode", "");
+
+  if (standbyMode.length() == 0) {
+    standbyMode = getJsonString(payload, "standby_mode", "");
+  }
+
+  http.end();
+
+  if (commandId <= 0 || commandType.length() == 0) {
+    return;
+  }
+
+  Serial.print("Eksekusi command backend: ");
+  Serial.print(commandType);
+  if (motorPosition.length() > 0) {
+    Serial.print(" | motor_position: ");
+    Serial.print(motorPosition);
+  }
+  if (standbyMode.length() > 0) {
+    Serial.print(" | standby_mode: ");
+    Serial.print(standbyMode);
+  }
+  Serial.println();
+
+  String resultMessage = "";
+  bool success = executeBackendCommand(commandType, motorPosition, standbyMode, resultMessage);
+
+  ackCommandToBackend(
+    commandId,
+    success ? "completed" : "failed",
+    resultMessage
+  );
+}
+
+String buildMonitoringPayloadJson() {
+  String safePresetName = sanitizeJsonValue(activePresetName);
+  String safeStatusSistem = sanitizeJsonValue(statusSistem);
+  String safeStatusSensor = sanitizeJsonValue(statusSensor);
+  String safeStatusMotor = sanitizeJsonValue(statusMotor);
+  String safeStatusBuzzer = sanitizeJsonValue(statusBuzzer);
+  String safeStatusOnline = sanitizeJsonValue(statusOnline);
+  String safeFinishStandbyMode = sanitizeJsonValue(finishStandbyMode);
+  String safeCurrentState = sanitizeJsonValue(currentState);
+  String safeHeaterStatus = sanitizeJsonValue(heaterStatus);
+  int wifiRssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  bool warningOverheat = suhuC > suhuMax && suhuC < suhuBahaya;
+  String warningMessage = warningOverheat ? "TERLALU PANAS" : "";
+  String lastErrorCode = "";
+
+  if (sensorError || suhuC == -999.0) {
+    lastErrorCode = "SENSOR_ERROR";
+  } else if (suhuC >= suhuBahaya) {
+    lastErrorCode = "OVERHEAT_DANGER";
+  }
+
+  String json = "{";
+  json += "\"device_code\":\"" + deviceCode + "\",";
+  json += "\"preset_id\":" + String(activePresetId) + ",";
+  json += "\"preset_name\":\"" + safePresetName + "\",";
+  json += "\"temperature\":" + String(suhuC, 1) + ",";
+  json += "\"current_temperature\":" + String(suhuC, 1) + ",";
+  json += "\"target_temperature\":" + String(targetTemp, 1) + ",";
+  json += "\"min_temperature\":" + String(suhuMin, 1) + ",";
+  json += "\"max_temperature\":" + String(suhuMax, 1) + ",";
+  json += "\"current_state\":\"" + safeCurrentState + "\",";
+  json += "\"status\":\"" + safeStatusSistem + "\",";
+  json += "\"sensor_status\":\"" + safeStatusSensor + "\",";
+  json += "\"motor_status\":\"" + safeStatusMotor + "\",";
+  json += "\"motor_degree\":" + String(motorCurrentDegree) + ",";
+  json += "\"motor_step_current\":" + String(motorCurrentStep) + ",";
+  json += "\"motor_step_open\":" + String(motorStepOpen) + ",";
+  json += "\"motor_step_close\":" + String(motorStepClose) + ",";
+  json += "\"motor_step_low\":" + String(motorStepLow) + ",";
+  json += "\"motor_step_medium\":" + String(motorStepMedium) + ",";
+  json += "\"motor_step_high\":" + String(motorStepHigh) + ",";
+  json += "\"buzzer_status\":\"" + safeStatusBuzzer + "\",";
+  json += "\"online_status\":\"" + safeStatusOnline + "\",";
+  json += "\"heater_status\":\"" + safeHeaterStatus + "\",";
+  json += "\"wifi_rssi\":" + String(wifiRssi) + ",";
+  json += "\"last_error_code\":\"" + lastErrorCode + "\",";
+  json += "\"uptime_seconds\":" + String(millis() / 1000) + ",";
+  json += "\"warning_overheat\":" + String(warningOverheat ? "true" : "false") + ",";
+  json += "\"warning_message\":\"" + warningMessage + "\",";
+  json += "\"process_active\":" + String(prosesAktif ? "true" : "false") + ",";
+  json += "\"process_finished\":" + String(prosesSelesai ? "true" : "false") + ",";
+  json += "\"waiting_confirmation\":" + String(menungguKonfirmasi ? "true" : "false") + ",";
+  json += "\"finish_standby_mode\":\"" + safeFinishStandbyMode + "\",";
+  json += "\"remaining_time\":" + String(sisaWaktu) + ",";
+  json += "\"timer_remaining\":" + String(sisaWaktu) + ",";
+  json += "\"min_temp\":" + String(suhuMin, 1) + ",";
+  json += "\"max_temp\":" + String(suhuMax, 1) + ",";
+  json += "\"duration_seconds\":" + String(durasiGoreng);
+  json += "}";
+
+  return json;
+}
+
+bool postJsonToBackend(String endpoint, String json, String requestLabel) {
+  if (!isBackendNetworkAvailable()) {
+    statusOnline = "OFFLINE";
+    Serial.print(requestLabel);
+    Serial.println(" tidak terkirim: WiFi offline.");
+    return false;
+  }
+
+  HTTPClient http;
+  String url = backendBaseUrl + endpoint;
+
+  http.setTimeout(httpTimeoutMs);
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+
+  if (apiToken.length() > 0) {
+    http.addHeader("Authorization", "Bearer " + apiToken);
+  }
+
+  int httpCode = http.POST(json);
+  String response = http.getString();
+
+  Serial.print("POST ");
+  Serial.print(requestLabel);
+  Serial.print(" HTTP Code: ");
+  Serial.println(httpCode);
+  Serial.println(response);
+
+  bool success = httpCode >= 200 && httpCode < 300;
+  http.end();
+  return success;
+}
+
+void sendMonitoringHeartbeat() {
+  String json = buildMonitoringPayloadJson();
+  bool success = postJsonToBackend(endpointMonitoringHeartbeat, json, "heartbeat");
+
+  if (success) {
+    statusOnline = "ONLINE";
+  } else if (isBackendNetworkAvailable()) {
+    statusOnline = "HEARTBEAT ERROR";
+  }
+}
+
+void sendLogToBackend() {
+  String json = buildMonitoringPayloadJson();
+  bool success = postJsonToBackend(endpointLog, json, "log");
+
+  if (success) {
+    statusOnline = "ONLINE";
+    if (prosesSelesai && !menungguKonfirmasi && currentState == "FINISHED") {
+      finishResultPendingUpload = false;
+    }
+  } else if (isBackendNetworkAvailable()) {
+    statusOnline = "LOG ERROR";
+  }
+}
+
+// =======================================================
+// LOGIKA SISTEM
+// =======================================================
+void enterFinishWaitingState() {
+  prosesAktif = false;
+  prosesSelesai = true;
+  menungguKonfirmasi = true;
+  sisaWaktu = 0;
+  setWorkflowState("WAITING_CONFIRMATION", "MENUNGGU KONFIRMASI");
+  finishResultPendingUpload = false;
+  buzzerOn();
+  sendLogToBackend();
+}
+
+bool initializeSystem() {
+  if (prosesAktif || menungguKonfirmasi) {
+    setWorkflowState(currentState, statusSistem);
+    beep(2, 150);
+    return false;
+  }
+
+  applyDefaultPreset();
+  getActivePresetFromBackend();
+  targetTemp = computeTargetTemperature();
+  prosesAktif = false;
+  prosesSelesai = false;
+  menungguKonfirmasi = false;
+  finishResultPendingUpload = false;
+  systemInitialized = true;
+  initializeStartedMillis = 0;
+  buzzerOff();
+  setWorkflowState("PREHEATING", "BELUM READY");
+  moveMotorToDegree(135);
+  if (webSocketStarted) {
+    broadcastMonitoringSnapshot();
+  }
+  sendLogToBackend();
+  return true;
+}
+
+bool enterStandbyMode() {
+  if (prosesAktif || menungguKonfirmasi) {
+    return false;
+  }
+
+  if (!systemInitialized) {
+    setWorkflowState("IDLE", "IDLE");
+    return false;
+  }
+
+  prosesAktif = false;
+  prosesSelesai = false;
+  menungguKonfirmasi = false;
+  finishResultPendingUpload = false;
+  sisaWaktu = 0;
+  applyFinishStandbyPosition();
+  setWorkflowState("STANDBY", "STANDBY");
+  buzzerOff();
+  sendLogToBackend();
+  return true;
+}
+
+void updateStatusSistem() {
+  if (sensorError || suhuC == -999.0) {
+    setWorkflowState("ERROR", "SENSOR ERROR");
+    prosesAktif = false;
+    sisaWaktu = 0;
+    buzzerOn();
+    return;
+  }
+
+  if (suhuC >= suhuBahaya) {
+    setWorkflowState("ERROR", "BAHAYA PANAS");
+    prosesAktif = false;
+    sisaWaktu = 0;
+    buzzerOn();
+    return;
+  }
+
+  if (!systemInitialized) {
+    sisaWaktu = 0;
+    buzzerOff();
+    setWorkflowState("IDLE", "IDLE");
+    return;
+  }
+
+  if (currentState == "ERROR") {
+    sisaWaktu = 0;
+    return;
+  }
+
+  if (currentState == "STANDBY") {
+    sisaWaktu = 0;
+    buzzerOff();
+    return;
+  }
+
+  if (currentState == "INITIALIZING") {
+    sisaWaktu = 0;
+    if (millis() - initializeStartedMillis >= intervalInitializing) {
+      if (suhuC >= suhuMin && suhuC <= suhuMax) {
+        setWorkflowState("READY", "READY");
+      } else {
+        setWorkflowState("PREHEATING", suhuC < suhuMin ? "BELUM READY" : "TERLALU PANAS");
+      }
+    }
+    buzzerOff();
+    return;
+  }
+
+  if (prosesAktif) {
+    unsigned long elapsed = (millis() - waktuMulaiProses) / 1000;
+
+    if (elapsed >= (unsigned long)durasiGoreng) {
+      enterFinishWaitingState();
+      return;
+    } else {
+      sisaWaktu = durasiGoreng - elapsed;
+      setWorkflowState("COOKING", "MENGGORENG");
+      buzzerOff();
+      applyAdaptiveThermalControl();
+      return;
+    }
+  }
+
+  sisaWaktu = 0;
+
+  if (menungguKonfirmasi) {
+    setWorkflowState("WAITING_CONFIRMATION", "MENUNGGU KONFIRMASI");
+    buzzerOn();
+    return;
+  }
+
+  if (currentState == "FINISHED" || prosesSelesai) {
+    setWorkflowState("FINISHED", "SELESAI DIKONFIRMASI");
+    buzzerOff();
+    return;
+  }
+
+  if (suhuC < suhuMin) {
+    setWorkflowState("PREHEATING", "BELUM READY");
+    buzzerOff();
+    applyAdaptiveThermalControl();
+  } else if (suhuC >= suhuMin && suhuC <= suhuMax) {
+    setWorkflowState("READY", "READY");
+    buzzerOff();
+    applyAdaptiveThermalControl();
+  } else if (suhuC > suhuMax && suhuC < suhuBahaya) {
+    setWorkflowState("PREHEATING", "TERLALU PANAS");
+    buzzerOff();
+    applyAdaptiveThermalControl();
+  }
+}
+
+void startFryingProcess() {
+  if (!systemInitialized || currentState != "READY") {
+    setWorkflowState(systemInitialized ? currentState : "IDLE", systemInitialized ? statusSistem : "IDLE");
+    beep(2, 150);
+    return;
+  }
+
+  if (menungguKonfirmasi) {
+    setWorkflowState("WAITING_CONFIRMATION", "MENUNGGU KONFIRMASI");
+    beep(2, 150);
+    return;
+  }
+
+  if (sensorError || suhuC == -999.0) {
+    setWorkflowState("ERROR", "GAGAL SENSOR");
+    beep(2, 150);
+    return;
+  }
+
+  if (suhuC < suhuMin || suhuC > suhuMax) {
+    setWorkflowState("PREHEATING", "BELUM SESUAI");
+    beep(2, 150);
+    return;
+  }
+
+  prosesAktif = true;
+  prosesSelesai = false;
+  menungguKonfirmasi = false;
+  finishResultPendingUpload = false;
+  waktuMulaiProses = millis();
+  setWorkflowState("COOKING", "MENGGORENG");
+
+  beep(1, 300);
+  applyAdaptiveThermalControl();
+
+  sendLogToBackend();
+}
+
+void stopFryingProcess() {
+  prosesAktif = false;
+  prosesSelesai = false;
+  menungguKonfirmasi = false;
+  finishResultPendingUpload = false;
+  sisaWaktu = 0;
+  setWorkflowState("ERROR", "EMERGENCY STOP");
+
+  buzzerOff();
+  motorCloseAction();
+  beep(1, 150);
+
+  sendLogToBackend();
+}
+
+bool confirmFinishProcess() {
+  if (menungguKonfirmasi) {
+    prosesAktif = false;
+    prosesSelesai = true;
+    menungguKonfirmasi = false;
+    sisaWaktu = 0;
+    setWorkflowState("FINISHED", "SELESAI DIKONFIRMASI");
+    finishResultPendingUpload = true;
+
+    buzzerOff();
+    applyFinishStandbyPosition();
+    sendLogToBackend();
+    return true;
+  }
+
+  if (prosesSelesai && currentState == "FINISHED") {
+    return true;
+  }
+
+  return false;
+}
+
+// =======================================================
+// LCD
+// =======================================================
+void clearLCDLine(int row) {
+  lcd.setCursor(0, row);
+  lcd.print("                ");
+}
+
+void updateLCD() {
+  clearLCDLine(0);
+  clearLCDLine(1);
+
+  lcd.setCursor(0, 0);
+  if (sensorError || suhuC == -999.0) {
+    lcd.print("Suhu: ERROR");
+  } else {
+    lcd.print("Suhu:");
+    lcd.print(suhuC, 1);
+    lcd.print((char)223);
+    lcd.print("C");
+  }
+
+  lcd.setCursor(0, 1);
+  if (prosesAktif) {
+    lcd.print("Run ");
+    lcd.print(sisaWaktu);
+    lcd.print("s");
+  } else if (menungguKonfirmasi) {
+    lcd.print("Wait Confirm");
+  } else if (prosesSelesai) {
+    lcd.print("Finish OK");
+  } else {
+    lcd.print(statusSistem);
+  }
+}
+
+// =======================================================
+// SERIAL
+// =======================================================
+void printSerialLog() {
+  Serial.println("=================================");
+  Serial.print("Preset        : ");
+  Serial.print(activePresetName);
+  Serial.print(" | ID: ");
+  Serial.println(activePresetId);
+
+  Serial.print("Suhu          : ");
+  if (sensorError || suhuC == -999.0) Serial.println("ERROR");
+  else {
+    Serial.print(suhuC);
+    Serial.println(" C");
+  }
+
+  Serial.print("Suhu Min-Max  : ");
+  Serial.print(suhuMin);
+  Serial.print(" - ");
+  Serial.println(suhuMax);
+
+  Serial.print("Durasi        : ");
+  Serial.print(durasiGoreng);
+  Serial.println(" detik");
+
+  Serial.print("Current State : ");
+  Serial.println(currentState);
+
+  Serial.print("Status Sistem : ");
+  Serial.println(statusSistem);
+
+  Serial.print("Sensor        : ");
+  Serial.println(statusSensor);
+
+  Serial.print("Motor         : ");
+  Serial.println(statusMotor);
+
+  Serial.print("Motor Degree  : ");
+  Serial.println(motorCurrentDegree);
+
+  Serial.print("Motor Step    : ");
+  Serial.println(motorCurrentStep);
+
+  Serial.print("Target Temp   : ");
+  Serial.println(targetTemp);
+
+  Serial.print("Heater        : ");
+  Serial.println(heaterStatus);
+
+  Serial.print("Standby Mode  : ");
+  Serial.println(finishStandbyMode);
+
+  Serial.print("Buzzer        : ");
+  Serial.println(statusBuzzer);
+
+  Serial.print("Selesai       : ");
+  Serial.print(prosesSelesai ? "YA" : "TIDAK");
+  Serial.print(" | Tunggu Konfirmasi: ");
+  Serial.println(menungguKonfirmasi ? "YA" : "TIDAK");
+
+  Serial.print("Online        : ");
+  Serial.println(statusOnline);
+
+  Serial.print("Dashboard HP  : http://");
+  Serial.println(WiFi.softAPIP());
+}
+
+// =======================================================
+// WEB LOCAL HP
+// =======================================================
+String getHTMLPage() {
+  String html = "";
+
+  html += "<!DOCTYPE html><html><head>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<title>Smart Fryer ESP32</title>";
+  html += "<style>";
+  html += "body{font-family:Arial;background:#111;color:#fff;margin:0;padding:20px;}";
+  html += ".card{background:#1e1e1e;padding:16px;border-radius:12px;margin-bottom:14px;}";
+  html += "h1{font-size:24px;margin-bottom:5px;}";
+  html += ".temp{font-size:42px;font-weight:bold;color:#00e676;}";
+  html += ".status{font-size:22px;font-weight:bold;color:#ffd54f;}";
+  html += "button{width:100%;padding:14px;margin:6px 0;border:0;border-radius:10px;font-size:16px;font-weight:bold;}";
+  html += ".start{background:#00c853;color:#000;}";
+  html += ".stop{background:#ff5252;color:#fff;}";
+  html += ".test{background:#40c4ff;color:#000;}";
+  html += "input{width:95%;padding:10px;margin:5px 0;border-radius:8px;border:0;}";
+  html += "label{font-size:14px;color:#ccc;}";
+  html += "</style>";
+  html += "<meta http-equiv='refresh' content='5'>";
+  html += "</head><body>";
+
+  html += "<h1>Smart Fryer ESP32</h1>";
+  html += "<p>Dashboard Monitoring dan Kontrol HP</p>";
+
+  html += "<div class='card'>";
+  html += "<div>Suhu Minyak</div>";
+  if (sensorError || suhuC == -999.0) html += "<div class='temp'>ERROR</div>";
+  else html += "<div class='temp'>" + String(suhuC, 1) + " &deg;C</div>";
+  html += "<div class='status'>" + statusSistem + "</div>";
+  html += "</div>";
+
+  html += "<div class='card'>";
+  html += "<b>Preset Aktif</b><br><br>";
+  html += "Nama: " + activePresetName + "<br>";
+  html += "Preset ID: " + String(activePresetId) + "<br>";
+  html += "Current State: " + currentState + "<br>";
+  html += "Target Temp: " + String(targetTemp, 1) + " &deg;C<br>";
+  html += "Suhu Min: " + String(suhuMin, 1) + "<br>";
+  html += "Suhu Max: " + String(suhuMax, 1) + "<br>";
+  html += "Durasi: " + String(durasiGoreng) + " detik<br>";
+  html += "Standby Finish: " + finishStandbyMode + "<br>";
+  html += "Online: " + statusOnline + "<br>";
+  html += "</div>";
+
+  html += "<div class='card'>";
+  html += "<b>Status Komponen</b><br><br>";
+  html += "Sensor: " + statusSensor + "<br>";
+  html += "Motor Posisi: " + statusMotor + "<br>";
+  html += "Motor Degree: " + String(motorCurrentDegree) + "&deg;<br>";
+  html += "Motor Step Saat Ini: " + String(motorCurrentStep) + "<br>";
+  html += "Heater: " + heaterStatus + "<br>";
+  html += "Buzzer: " + statusBuzzer + "<br>";
+  html += "Proses: " + String(prosesAktif ? "Aktif" : "Tidak Aktif") + "<br>";
+  html += "Proses Selesai: " + String(prosesSelesai ? "Ya" : "Tidak") + "<br>";
+  html += "Menunggu Konfirmasi: " + String(menungguKonfirmasi ? "Ya" : "Tidak") + "<br>";
+  html += "Sisa Waktu: " + String(sisaWaktu) + " detik<br>";
+  html += "</div>";
+
+  html += "<div class='card'>";
+  html += "<b>Workflow Runtime</b><br><br>";
+  html += "Gunakan Inisiasi sebelum START. Saat timer habis, buzzer akan terus bunyi sampai operator menekan tombol selesai.<br><br>";
+  html += "<a href='/initialize'><button class='test'>Inisiasi Sistem</button></a>";
+  html += "<a href='/finish'><button class='start'>Konfirmasi Selesai</button></a>";
+  html += "<a href='/standby'><button class='test'>Masuk Standby</button></a>";
+  html += "<a href='/set-standby?mode=off'><button class='test'>Standby OFF</button></a>";
+  html += "<a href='/set-standby?mode=low'><button class='test'>Standby LOW</button></a>";
+  html += "</div>";
+
+  html += "<div class='card'>";
+  html += "<b>Setting Motor</b><br><br>";
+  html += "Posisi Saat Ini: " + statusMotor + "<br>";
+  html += "Target Step OPEN / CLOSE: " + String(motorStepOpen) + " / " + String(motorStepClose) + "<br>";
+  html += "Target Step LOW / MEDIUM / HIGH: " + String(motorStepLow) + " / " + String(motorStepMedium) + " / " + String(motorStepHigh) + "<br><br>";
+  html += "<a href='/set-motor?pos=off'><button class='test'>Set Motor OFF</button></a>";
+  html += "<a href='/set-motor?pos=low'><button class='test'>Set Motor LOW</button></a>";
+  html += "<a href='/set-motor?pos=medium'><button class='test'>Set Motor MEDIUM</button></a>";
+  html += "<a href='/set-motor?pos=high'><button class='test'>Set Motor HIGH</button></a>";
+  html += "</div>";
+
+  html += "<div class='card'>";
+  html += "<a href='/start'><button class='start'>Mulai Penggorengan</button></a>";
+  html += "<a href='/stop'><button class='stop'>Emergency Stop</button></a>";
+  html += "<a href='/finish'><button class='start'>Konfirmasi Selesai</button></a>";
+  html += "<a href='/sync-preset'><button class='test'>Ambil Preset Online</button></a>";
+  html += "<a href='/send-log'><button class='test'>Kirim Log Sekarang</button></a>";
+  html += "<a href='/test-buzzer'><button class='test'>Test Buzzer</button></a>";
+  html += "<a href='/test-motor-open'><button class='test'>Test Motor OPEN</button></a>";
+  html += "<a href='/test-motor-close'><button class='test'>Test Motor OFF</button></a>";
+  html += "</div>";
+
+  html += "</body></html>";
+
+  return html;
+}
+
+// =======================================================
+// ROUTE WEB SERVER
+// =======================================================
+void handleRoot() {
+  server.send(200, "text/html", getHTMLPage());
+}
+
+void handleInitialize() {
+  initializeSystem();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleStart() {
+  startFryingProcess();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleStop() {
+  stopFryingProcess();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleFinish() {
+  confirmFinishProcess();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleStandby() {
+  enterStandbyMode();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSyncPreset() {
+  getActivePresetFromBackend();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSendLog() {
+  sendLogToBackend();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleTestBuzzer() {
+  if (canUseManualOverride()) {
+    beep(2, 200);
+  }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleTestMotorOpen() {
+  if (canUseManualOverride()) {
+    motorOpenAction();
+  }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleTestMotorClose() {
+  if (canUseManualOverride()) {
+    motorCloseAction();
+  }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSetMotorPosition() {
+  String targetPosition = server.arg("pos");
+  targetPosition.toUpperCase();
+
+  if (canUseManualOverride() && isValidMotorPosition(targetPosition)) {
+    moveMotorToPosition(targetPosition);
+    sendLogToBackend();
+  }
+
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleSetStandbyMode() {
+  String targetMode = server.arg("mode");
+  targetMode.toUpperCase();
+
+  if (setFinishStandbyModeValue(targetMode)) {
+    sendLogToBackend();
+  }
+
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED: {
+      IPAddress ip = webSocket.remoteIP(num);
+      Serial.print("[WS] Client ");
+      Serial.print(num);
+      Serial.print(" CONNECTED from ");
+      Serial.println(ip);
+      sendMonitoringSnapshotToClient(num);
+      break;
+    }
+
+    case WStype_DISCONNECTED:
+      Serial.print("[WS] Client ");
+      Serial.print(num);
+      Serial.println(" DISCONNECTED");
+      break;
+
+    case WStype_TEXT:
+      Serial.print("[WS] Client ");
+      Serial.print(num);
+      Serial.print(" TEXT: ");
+      Serial.println((char*)payload);
+      break;
+
+    case WStype_ERROR:
+      Serial.print("[WS] Client ");
+      Serial.print(num);
+      Serial.println(" ERROR");
+      break;
+
+    default:
+      Serial.print("[WS] Client ");
+      Serial.print(num);
+      Serial.print(" EVENT type=");
+      Serial.print(type);
+      Serial.print(" length=");
+      Serial.println(length);
+      break;
+  }
+}
+
+void broadcastMonitoringSnapshot() {
+  String json = buildMonitoringPayloadJson();
+  webSocket.broadcastTXT(json);
+}
+
+void sendMonitoringSnapshotToClient(uint8_t num) {
+  String json = buildMonitoringPayloadJson();
+  webSocket.sendTXT(num, json);
+}
+
+void handleJSON() {
+  String json = buildMonitoringPayloadJson();
+  server.send(200, "application/json", json);
+}
+
+// =======================================================
+// SETUP
+// =======================================================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(thermoCS, OUTPUT);
+  pinMode(thermoSCK, OUTPUT);
+  pinMode(thermoSO, INPUT);
+
+  digitalWrite(thermoCS, HIGH);
+  digitalWrite(thermoSCK, HIGH);
+
+  pinMode(buzzerPin, OUTPUT);
+  buzzerOff();
+
+  pinMode(motorIn1, OUTPUT);
+  pinMode(motorIn2, OUTPUT);
+  pinMode(motorIn3, OUTPUT);
+  pinMode(motorIn4, OUTPUT);
+  motorSetup();
+  motorStopCoil();
+
+  Wire.begin(lcdSDA, lcdSCL);
+
+  lcd.init();
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Fryer");
+  lcd.setCursor(0, 1);
+  lcd.print("Starting...");
+  delay(1500);
+
+  applyDefaultPreset();
+  connectInternetWiFi();
+  targetTemp = computeTargetTemperature();
+  setWorkflowState("IDLE", "IDLE");
+
+  server.on("/", handleRoot);
+  server.on("/initialize", handleInitialize);
+  server.on("/start", handleStart);
+  server.on("/stop", handleStop);
+  server.on("/finish", handleFinish);
+  server.on("/standby", handleStandby);
+  server.on("/sync-preset", handleSyncPreset);
+  server.on("/send-log", handleSendLog);
+  server.on("/test-buzzer", handleTestBuzzer);
+  server.on("/test-motor-open", handleTestMotorOpen);
+  server.on("/test-motor-close", handleTestMotorClose);
+  server.on("/set-motor", handleSetMotorPosition);
+  server.on("/set-standby", handleSetStandbyMode);
+  server.on("/json", handleJSON);
+
+  server.begin();
+  webSocket.begin();
+  webSocket.onEvent(handleWebSocketEvent);
+  webSocketStarted = true;
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("State: IDLE");
+  lcd.setCursor(0, 1);
+  lcd.print(WiFi.softAPIP());
+  delay(2500);
+
+  sendLogToBackend();
+
+  Serial.println("Smart Fryer ESP32 aktif");
+}
+
+// =======================================================
+// LOOP
+// =======================================================
+void loop() {
+  server.handleClient();
+  webSocket.loop();
+  updateBuzzer();
+
+  unsigned long now = millis();
+
+  if (now - lastReadMillis >= intervalRead) {
+    lastReadMillis = now;
+    suhuC = readTemperatureC();
+    updateStatusSistem();
+  }
+
+  if (now - lastLCDMillis >= intervalLCD) {
+    lastLCDMillis = now;
+    updateLCD();
+  }
+
+  if (now - lastSerialMillis >= intervalSerial) {
+    lastSerialMillis = now;
+    printSerialLog();
+  }
+
+  if (now - lastWsBroadcastMillis >= intervalWsBroadcast) {
+    lastWsBroadcastMillis = now;
+    broadcastMonitoringSnapshot();
+  }
+
+  if (now - lastHeartbeatMillis >= intervalMonitoringHeartbeat) {
+    lastHeartbeatMillis = now;
+    sendMonitoringHeartbeat();
+  }
+
+  if (finishResultPendingUpload && isBackendNetworkAvailable() &&
+      now - lastFinishUploadRetryMillis >= intervalFinishUploadRetry) {
+    lastFinishUploadRetryMillis = now;
+    lastSendLogMillis = now;
+    sendLogToBackend();
+  } else if (now - lastSendLogMillis >= intervalSendLog) {
+    lastSendLogMillis = now;
+    sendLogToBackend();
+  }
+
+  if (now - lastCommandPollMillis >= intervalCommandPoll) {
+    lastCommandPollMillis = now;
+    pollCommandFromBackend();
+  }
+}
